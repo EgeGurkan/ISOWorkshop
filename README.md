@@ -4,18 +4,20 @@ A compact, dark-themed Windows ISO utility built with Python and PySide6.
 
 <img width="380" height="132" alt="1" src="https://github.com/user-attachments/assets/21c99d89-d286-4887-ba79-8d857205dffd" />
 
-## Requirements
+## Download
 
-- Windows OS with Python and dependencies
+Download **`ISOWorkshop.exe`** from the [Releases page](https://github.com/EgeGurkan/ISOWorkshop/releases) and run it.
 
-`py -m pip install --upgrade PySide6 pycdlib pyinstaller`
+## Run from source
 
+- Windows with Python 3 and the dependencies below
 - Optional: full 7-Zip command-line tools (`7z.exe` **and** `7z.dll` in the same folder). These are used as a fallback for ISO/UDF images that `pycdlib` cannot open. No extra 7-Zip downloads are needed if both files are present.
 
-Install the Python dependencies in a PowerShell window opened in the project directory:
+Install the Python dependencies and start the app in a PowerShell window opened in the project directory:
 
 ```
-py iso_workshop.py
+py -m pip install --upgrade PySide6 pycdlib
+py "ISO Workshop.py"
 ```
 
 ## Interface
@@ -78,13 +80,25 @@ Operations run in a background worker, leaving the interface responsive. Progres
 
 ```
 py -m pip install pyinstaller
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ISO Workshop" iso_workshop.py
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ISOWorkshop" --icon "ISOWorkshop.ico" "ISO Workshop.py"
 ```
 
 The running window uses the file icon registered for `.iso` in Windows. A packaged `.exe` may require an additional `.ico` file at build time if you want to customize the executable's icon on disk.
 
 ## Project files
 
-- `iso_workshop.py` — application, ISO engine, GUI and background tasks
+- `ISO Workshop.py` — application, ISO engine, GUI and background tasks
+- `ISOWorkshop.ico` — application icon
 
 The application processes files locally. It does not upload your ISO files to a service.
+
+## Disclaimer
+
+- ISO Workshop is an independent, non-commercial hobby project. It is **not affiliated with, endorsed by or sponsored by Microsoft Corporation, Igor Pavlov / 7-Zip** or any other third party. "Windows" and "7-Zip" are trademarks of their respective owners and are used only to describe compatibility. 7-Zip is **not** included in this repository; if you use it, it remains subject to its own license.
+- Only create, extract or distribute ISO images and files that you own or are licensed to use. ISO Workshop does not bypass copy protection, and the user is solely responsible for complying with the license terms of any software or content inside an image.
+- Writing and extracting images can overwrite existing files. Keep backups of important data and check output paths before starting an operation.
+- The software is provided **"as is", without warranty of any kind**, express or implied. To the maximum extent permitted by law, the author is not liable for any damages, data loss or other liability arising from the use of this software.
+
+## License
+
+Released under the [MIT License](LICENSE) © 2026 ISOWorkshop Contributors.
