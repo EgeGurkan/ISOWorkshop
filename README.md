@@ -40,7 +40,7 @@ Select a source folder and an output `.iso` file. The **Label** field controls t
 | Label | Up to 32 characters: A-Z, 0-9, spaces, underscores |
 | Create GZip copy | Optional and **off by default** |
 
-<img width="380" height="509" alt="2" src="https://github.com/user-attachments/assets/da31646c-cad9-4c3d-ae56-0f32e84388af" />
+<img width="380" height="590" alt="test" src="https://github.com/user-attachments/assets/127463d1-29eb-40fb-99a1-f67af00b34e0" />
 
 When ISO 9660 or ISO 9660 + Joliet is selected, the application checks the source tree. If a path reaches seven nested directory levels, the selection changes to the recommended **UDF 2.60 + Joliet**. This check happens when choosing or editing Source, when changing File System, and immediately before packing.
 
