@@ -18,6 +18,7 @@ must be provided by the user. The app does not invent boot code.
 from __future__ import annotations
 
 import gzip
+import html
 import ctypes
 import os
 import re
@@ -32,9 +33,9 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, Qt, QThread, QUrl, Signal, QSize, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QUrl, Signal, QSize, QTimer
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen,
+    QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen,
     QPixmap, QRadialGradient,
 )
 from PySide6.QtWidgets import (
@@ -90,6 +91,52 @@ def _clean_iso_name(name: str, is_dir: bool, level: int, used: set[str]) -> str:
             used.add(key)
             return candidate
     raise ValueError("Could not generate a unique ISO 9660 name.")
+
+
+# Joliet allows at most 64 UCS-2 characters per name.  pycdlib enforces the
+# limit on the UTF-8 encoding (stricter: "ş", "ç", "ı" count as two bytes),
+# which also guarantees the UCS-2 limit, so names are measured in UTF-8 bytes.
+JOLIET_MAX_NAME_BYTES = 64
+_JOLIET_FORBIDDEN = re.compile(r"[\x00-\x1f*/:;?\\]")
+
+
+def _utf8_truncate(text: str, max_bytes: int) -> str:
+    """Cut text to at most max_bytes of UTF-8 without splitting a character."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+
+def _clean_joliet_name(name: str, is_dir: bool, used: set[str]) -> tuple[str, bool]:
+    """Return a unique Joliet name within 64 characters, keeping the extension.
+
+    Joliet lifts ISO9660's 8.3 restriction but is not unlimited.  Long names
+    are shortened only in the Joliet namespace; UDF keeps the original name.
+    Returns (name, changed).
+    """
+    cleaned = _JOLIET_FORBIDDEN.sub("_", name)
+    if is_dir or "." not in cleaned.lstrip("."):
+        stem, ext = cleaned, ""
+    else:
+        stem, ext = cleaned.rsplit(".", 1)
+        ext = "." + ext
+        if len(ext.encode("utf-8")) > 16:
+            # Not a real extension; treat the whole name as the stem.
+            stem, ext = cleaned, ""
+    for count in range(1_000_000):
+        suffix = "" if not count else f"~{count}"
+        room = JOLIET_MAX_NAME_BYTES - len((suffix + ext).encode("utf-8"))
+        base = _utf8_truncate(stem, room)
+        if base != stem or suffix:
+            # Windows ignores trailing dots/spaces, which could merge names.
+            base = base.rstrip(". ") or "_"
+        candidate = base + suffix + ext
+        key = candidate.casefold()
+        if key not in used:
+            used.add(key)
+            return candidate, candidate != name
+    raise ValueError("Could not generate a unique Joliet name.")
 
 
 def _virtual_join(parent: str, name: str) -> str:
@@ -177,6 +224,71 @@ def _iso_file_system_kwargs(system: str, level: int, label: str) -> dict:
     return settings
 
 
+# ------------------------- DISC CAPACITY -----------------------------
+
+SECTOR = 2048
+# (short label, nominal size label, phrase for "Fits a …", exact user capacity)
+DISC_TYPES = (
+    ("CD", "700 MB", "a CD", 359_849 * SECTOR),            # 80 min CD-R
+    ("DVD", "4.7 GB", "a DVD", 2_295_104 * SECTOR),        # DVD±R
+    ("DVD-DL", "8.5 GB", "a DVD-DL", 4_173_824 * SECTOR),  # DVD+R DL
+    ("BD", "25 GB", "a Blu-ray", 12_219_392 * SECTOR),     # BD-R SL
+)
+# Sector overhead per file system, measured against pycdlib's actual output:
+# (fixed descriptors/anchors, per file, per directory).
+_FS_OVERHEAD_SECTORS = {
+    "hybrid": (272, 1.12, 4.1),
+    "udf": (267, 1.07, 3.05),
+    "joliet": (30, 0.09, 2.07),
+    "iso": (24, 0.03, 1.02),
+}
+
+
+def _scan_source_size(source: Path, cancelled=lambda: False) -> dict | None:
+    """Collect what decides the ISO size, using the same rules as _make_iso."""
+    stats = {"files": 0, "dirs": 0, "bytes": 0, "sectors": 0}
+
+    def fail_on_scan_error(error):
+        raise error
+
+    for root, dirnames, filenames in os.walk(source, followlinks=False,
+                                             onerror=fail_on_scan_error):
+        if cancelled():
+            return None
+        dirnames[:] = [d for d in dirnames if not (Path(root) / d).is_symlink()]
+        stats["dirs"] += len(dirnames)
+        for filename in filenames:
+            local = Path(root) / filename
+            try:
+                info = local.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            stats["files"] += 1
+            stats["bytes"] += info.st_size
+            stats["sectors"] += -(-info.st_size // SECTOR)
+    return stats
+
+
+def _estimate_iso_bytes(stats: dict, filesystem: str, boot_bytes: int = 0) -> int:
+    base, per_file, per_dir = _FS_OVERHEAD_SECTORS.get(filesystem, _FS_OVERHEAD_SECTORS["hybrid"])
+    sectors = stats["sectors"] + base + per_file * stats["files"] + per_dir * stats["dirs"]
+    if boot_bytes:
+        sectors += -(-boot_bytes // SECTOR) + 2  # image + boot catalog
+    return int(-(-sectors // 1)) * SECTOR
+
+
+def _format_size(size: int) -> tuple[str, str]:
+    """Windows-style binary units, as shown by Explorer (GB = GiB)."""
+    if size >= 1024 ** 3:
+        return f"{size / 1024 ** 3:.2f}", "GB"
+    if size >= 1024 ** 2:
+        value = size / 1024 ** 2
+        return (f"{value:.0f}" if value >= 100 else f"{value:.1f}"), "MB"
+    return f"{max(1, round(size / 1024))}", "KB"
+
+
 def _make_iso(config: dict, progress) -> list[Path]:
     if pycdlib is None:
         raise RuntimeError("pycdlib eksik. Kurulum: python -m pip install pycdlib PySide6")
@@ -233,6 +345,19 @@ def _make_iso(config: dict, progress) -> list[Path]:
     # Each ISO9660 directory gets a unique set of generated compatibility names.
     used_names = defaultdict(set)
     iso_dirs = {source: "/"}
+    # Joliet namespace: names may need shortening to the 64-character limit,
+    # so children must be placed under their parent's *Joliet* name.
+    joliet_used = defaultdict(set)
+    joliet_dirs = {source: "/"}
+    # (original path relative to Source, name used in Joliet, is_dir)
+    joliet_renamed: list[tuple[str, str, bool]] = []
+
+    def joliet_path_for(local: Path, is_dir: bool) -> str:
+        name, changed = _clean_joliet_name(local.name, is_dir, joliet_used[local.parent])
+        if changed:
+            joliet_renamed.append((local.relative_to(source).as_posix(), name, is_dir))
+        return _virtual_join(joliet_dirs[local.parent], name)
+
     iso = pycdlib.PyCdlib()
     temporary = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.partial.iso")
     gzip_target = Path(str(target) + ".gz")
@@ -258,7 +383,7 @@ def _make_iso(config: dict, progress) -> list[Path]:
             else:
                 iso_dirs[local] = None
             if with_joliet:
-                kwargs["joliet_path"] = "/" + "/".join(relative)
+                joliet_dirs[local] = kwargs["joliet_path"] = joliet_path_for(local, True)
             if with_udf:
                 kwargs["udf_path"] = "/" + "/".join(relative)
             iso.add_directory(**kwargs)
@@ -279,7 +404,7 @@ def _make_iso(config: dict, progress) -> list[Path]:
                 iso_name = _clean_iso_name(local.name, False, config["level"], used_names[local.parent])
                 kwargs["iso_path"] = _virtual_join(parent_iso, iso_name) + ";1"
             if with_joliet:
-                kwargs["joliet_path"] = "/" + "/".join(relative)
+                kwargs["joliet_path"] = joliet_path_for(local, False)
             if with_udf:
                 kwargs["udf_path"] = "/" + "/".join(relative)
             iso.add_file(str(local), **kwargs)
@@ -293,7 +418,9 @@ def _make_iso(config: dict, progress) -> list[Path]:
             boot_iso_path = "/" + boot_filename + ";1"
             boot_kwargs = {"iso_path": boot_iso_path}
             if with_joliet:
-                boot_kwargs["joliet_path"] = "/_isoworkshop_boot.img"
+                # Reserve through the same set so a user file cannot collide.
+                boot_name, _ = _clean_joliet_name("_isoworkshop_boot.img", False, joliet_used[source])
+                boot_kwargs["joliet_path"] = "/" + boot_name
             if with_udf:
                 boot_kwargs["udf_path"] = "/_isoworkshop_boot.img"
             iso.add_file(str(boot_path), **boot_kwargs)
@@ -302,7 +429,8 @@ def _make_iso(config: dict, progress) -> list[Path]:
                 "bootcatfile": "/BOOT.CAT;1",
             }
             if with_joliet:
-                boot_args["joliet_bootcatfile"] = "/_isoworkshop_boot.cat"
+                cat_name, _ = _clean_joliet_name("_isoworkshop_boot.cat", False, joliet_used[source])
+                boot_args["joliet_bootcatfile"] = "/" + cat_name
             if with_udf:
                 boot_args["udf_bootcatfile"] = "/_isoworkshop_boot.cat"
             iso.add_eltorito(boot_iso_path, **boot_args)
@@ -351,6 +479,8 @@ def _make_iso(config: dict, progress) -> list[Path]:
                     progress(84 + int(15 * copied / src_size), "Compressing ISO.GZ copy...")
             os.replace(gzip_temp, gzip_target)
             created.append(gzip_target)
+        # Reported back to the UI so shortened Joliet names are not a surprise.
+        config["joliet_renamed"] = joliet_renamed
         progress(100, "Completed.")
         return created
     finally:
@@ -596,6 +726,12 @@ def _unpack_iso(iso_file: str, progress) -> list[Path]:
                 local_file.parent.mkdir(parents=True, exist_ok=True)
                 if local_file.exists() and local_file.is_dir():
                     raise ValueError(f"Cannot overwrite a directory with a file: {local_file}")
+                # The El Torito boot catalog is a virtual entry without file
+                # data; pycdlib refuses to extract it, which aborted the whole
+                # unpack of every boot ISO.  It is regenerated on repack anyway.
+                if iso.get_record(**{namespace: full_path}).inode is None:
+                    count += 1
+                    continue
                 # Existing matching file is intentionally overwritten; other files stay intact.
                 iso.get_file_from_iso(str(local_file), **{namespace: full_path})
                 count += 1
@@ -949,12 +1085,189 @@ class CompactStack(QStackedWidget):
         return QSize(0, 0)
 
 
+class MeasureThread(QThread):
+    """Walks the source folder off the UI thread; can be abandoned mid-scan."""
+    done = Signal(str, object)
+    failed = Signal(str, str)
+
+    def __init__(self, source: str):
+        super().__init__()
+        self.source = source
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            stats = _scan_source_size(Path(self.source), lambda: self._cancel)
+            if stats is not None and not self._cancel:
+                self.done.emit(self.source, stats)
+        except OSError as error:
+            if not self._cancel:
+                self.failed.emit(self.source, str(error))
+
+
+class DiscMeter(QWidget):
+    """Estimated ISO size against CD / DVD / DVD-DL / Blu-ray capacities."""
+
+    TRACK = QColor("#1e2936")
+    TICK = QColor("#3a4757")
+    MUTED = QColor("#64748b")
+    SOFT = QColor("#94a3b8")
+    TEXT = QColor("#f1f5f9")
+    OK = QColor("#22d3ee")
+    OVER = QColor("#f87171")
+    # Bar positions per capacity: equal visual room per disc class, so a CD
+    # remains readable next to a 25 GB Blu-ray.  Past BD the bar saturates.
+    STOPS = ((0, 0.0), (DISC_TYPES[0][3], 0.22), (DISC_TYPES[1][3], 0.48),
+             (DISC_TYPES[2][3], 0.70), (DISC_TYPES[3][3], 0.93),
+             (DISC_TYPES[3][3] * 2, 1.0))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(96)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.size_bytes: int | None = None
+        self.files = self.dirs = 0
+        self.message = "Select a source folder to measure"
+        self.busy = False
+
+    def sizeHint(self):
+        return QSize(300, 96)
+
+    def show_message(self, message: str, busy: bool = False):
+        self.message, self.busy = message, busy
+        if not busy:
+            self.size_bytes = None
+        self.setToolTip("")
+        self.update()
+
+    def show_size(self, size: int, files: int, dirs: int, data_bytes: int):
+        self.size_bytes, self.files, self.dirs, self.busy = size, files, dirs, False
+        value, unit = _format_size(data_bytes)
+        self.setToolTip(
+            f"Estimated ISO size, including file-system overhead.\n"
+            f"File data: {value} {unit} ({data_bytes:,} bytes)"
+        )
+        self.update()
+
+    @classmethod
+    def _position(cls, size: int) -> float:
+        for (s0, p0), (s1, p1) in zip(cls.STOPS, cls.STOPS[1:]):
+            if size <= s1:
+                return p0 + (p1 - p0) * (size - s0) / (s1 - s0)
+        return 1.0
+
+    def _fit_text(self) -> tuple[str, QColor]:
+        size = self.size_bytes
+        for _short, _nominal, phrase, capacity in DISC_TYPES:
+            if size <= capacity:
+                value, unit = _format_size(capacity - size)
+                return f"Fits {phrase}, with {value} {unit} to spare", self.OK
+        value, unit = _format_size(size - DISC_TYPES[-1][3])
+        return f"Exceeds a Blu-ray by {value} {unit}", self.OVER
+
+    @staticmethod
+    def _font(pixels: int, weight=QFont.Weight.Normal) -> QFont:
+        font = QFont("Segoe UI")
+        font.setPixelSize(pixels)
+        font.setWeight(weight)
+        return font
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect().adjusted(0, 0, -1, -1)
+        painter.setPen(QPen(QColor("#1a2430"), 1))
+        painter.setBrush(QColor("#0f151c"))
+        painter.drawRoundedRect(rect, 6, 6)
+
+        pad = 12
+        left, right = pad, self.width() - pad
+        width = right - left
+        has_size = self.size_bytes is not None
+
+        # --- Headline: big value on the left, verdict + counts on the right.
+        if has_size:
+            value, unit = _format_size(self.size_bytes)
+        else:
+            value, unit = "—", ""
+        big = self._font(26, QFont.Weight.DemiBold)
+        painter.setFont(big)
+        painter.setPen(self.TEXT if has_size and not self.busy else self.MUTED)
+        baseline = 39
+        painter.drawText(left, baseline, value)
+        x = left + painter.fontMetrics().horizontalAdvance(value) + 4
+        if unit:
+            painter.setFont(self._font(13, QFont.Weight.DemiBold))
+            painter.setPen(self.SOFT)
+            painter.drawText(x, baseline, unit)
+            x += painter.fontMetrics().horizontalAdvance(unit)
+        column = max(x + 16, left + 112)
+
+        if has_size and not self.busy:
+            verdict, dot = self._fit_text()
+            detail = f"{self.files:,} files in {self.dirs:,} folders"
+        else:
+            verdict, dot = self.message, self.MUTED
+            detail = "Estimated ISO size" if not self.busy else ""
+        # Anchored to the right edge; longer text grows towards the left.
+        painter.setFont(self._font(12, QFont.Weight.Medium))
+        metrics = painter.fontMetrics()
+        verdict = metrics.elidedText(verdict, Qt.TextElideMode.ElideRight, right - column - 12)
+        verdict_x = right - metrics.horizontalAdvance(verdict)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(dot)
+        painter.drawEllipse(QPointF(verdict_x - 9, 21), 3, 3)
+        painter.setPen(QColor("#cbd5e1"))
+        painter.drawText(verdict_x, 25, verdict)
+        if detail:
+            painter.setFont(self._font(11))
+            painter.setPen(self.MUTED)
+            metrics = painter.fontMetrics()
+            detail = metrics.elidedText(detail, Qt.TextElideMode.ElideLeft, right - column - 12)
+            painter.drawText(right - metrics.horizontalAdvance(detail), 41, detail)
+
+        # --- Capacity bar with disc ticks.
+        bar_top, bar_height = 54, 6
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.TRACK)
+        painter.drawRoundedRect(QRectF(left, bar_top, width, bar_height), 3, 3)
+        if has_size and not self.busy and self.size_bytes > 0:
+            fill = max(bar_height, width * self._position(self.size_bytes))
+            if self.size_bytes > DISC_TYPES[-1][3]:
+                painter.setBrush(self.OVER)
+            else:
+                gradient = QLinearGradient(left, 0, left + width, 0)
+                gradient.setColorAt(0.0, QColor("#22d3ee"))
+                gradient.setColorAt(0.5, QColor("#a78bfa"))
+                gradient.setColorAt(1.0, QColor("#e879f9"))
+                painter.setBrush(gradient)
+            painter.drawRoundedRect(QRectF(left, bar_top, fill, bar_height), 3, 3)
+
+        name_font = self._font(10, QFont.Weight.DemiBold)
+        size_font = self._font(10)
+        for short, nominal, _phrase, capacity in DISC_TYPES:
+            tick_x = left + width * self._position(capacity)
+            reached = has_size and not self.busy and self.size_bytes > capacity
+            painter.setPen(QPen(self.SOFT if reached else self.TICK, 1))
+            painter.drawLine(QPointF(tick_x, bar_top + bar_height + 2), QPointF(tick_x, bar_top + bar_height + 6))
+            for text, font, y, color in ((short, name_font, 79, self.SOFT), (nominal, size_font, 91, self.MUTED)):
+                painter.setFont(font)
+                painter.setPen(color)
+                text_width = painter.fontMetrics().horizontalAdvance(text)
+                tx = min(max(left, tick_x - text_width / 2), right - text_width)
+                painter.drawText(QPointF(tx, y), text)
+        painter.end()
+
+
 class ISOApp(QMainWindow):
     # Fixed pixel presets; dynamically expand if fonts or DPI demand it.
     # 380px width with 18px horizontal margins, no scroll areas.
     HOME_SIZE = (380, 130)
-    PACK_SIZE = (380, 509)
-    BOOT_SIZE = (380, 573)
+    PACK_SIZE = (380, 590)
+    BOOT_SIZE = (380, 654)
     UNPACK_SIZE = (380, 336)
 
     def __init__(self):
@@ -966,6 +1279,10 @@ class ISOApp(QMainWindow):
         self.last_unpack_directory: Path | None = None
         self.info_popup: QFrame | None = None
         self.info_dependencies: dict[str, QPushButton] = {}
+        # Disc capacity meter: latest scan result and in-flight scanners.
+        self.measure_source: str | None = None
+        self.measure_stats: dict | None = None
+        self.measure_threads: list[MeasureThread] = []
         self.app_icon = self._load_app_icon()
         # Application-level icon also covers dialogs and the Windows taskbar.
         QApplication.instance().setWindowIcon(self.app_icon)
@@ -1092,6 +1409,7 @@ class ISOApp(QMainWindow):
         self.iso_type.addItem("Normal ISO image", "normal")
         self.iso_type.addItem("Boot ISO image", "boot")
         self.iso_type.currentIndexChanged.connect(self._update_boot_fields)
+        self.iso_type.currentIndexChanged.connect(self._update_meter)
         layout.addLayout(self._field("Type", self.iso_type))
 
         fs_grid = QHBoxLayout()
@@ -1102,6 +1420,7 @@ class ISOApp(QMainWindow):
         self.filesystem.addItem("ISO 9660 + Joliet", "joliet")
         self.filesystem.addItem("ISO 9660", "iso")
         self.filesystem.currentIndexChanged.connect(self._check_source_depth)
+        self.filesystem.currentIndexChanged.connect(self._update_meter)
         self.iso_level = QComboBox()
         self.iso_level.addItem("Level 3", 3)
         self.iso_level.addItem("Level 2", 2)
@@ -1131,6 +1450,7 @@ class ISOApp(QMainWindow):
         self.depth_scan_timer.setSingleShot(True)
         self.depth_scan_timer.setInterval(300)
         self.depth_scan_timer.timeout.connect(self._check_source_depth)
+        self.depth_scan_timer.timeout.connect(self._measure_source)
         self.source.textChanged.connect(lambda _text: self.depth_scan_timer.start())
         target_line, self.target = self._browse_field("Target", self._browse_target, "Choose output .iso file…")
         layout.addLayout(target_line)
@@ -1144,6 +1464,11 @@ class ISOApp(QMainWindow):
         self.compression.setChecked(False)
         self.compression.setFixedHeight(20)
         layout.addWidget(self.compression)
+
+        layout.addSpacing(4)
+        self.disc_meter = DiscMeter()
+        layout.addWidget(self.disc_meter)
+        self.boot_file.textChanged.connect(self._update_meter)
 
         layout.addStretch(1)
         self.pack_status, self.pack_progress = self._progress_widgets(layout)
@@ -1301,6 +1626,7 @@ class ISOApp(QMainWindow):
                 self.target.setText(str(src.parent / (src.name + ".iso")))
             self.volume_label.setText(re.sub(r"[^a-zA-Z0-9_]", "_", Path(path).name).upper()[:32] or "MY_ISO")
             self._check_source_depth()
+            self._measure_source(force=True)
 
     def _check_source_depth(self):
         """Auto-select recommended UDF bridge when an ISO9660 choice is too shallow."""
@@ -1324,6 +1650,50 @@ class ISOApp(QMainWindow):
                 message = "Seven or more directory levels: switched to UDF 2.60 + Joliet."
                 self.pack_status.setText(message)
                 self.filesystem.setToolTip(message)
+
+    def _measure_source(self, force: bool = False):
+        """Scan the source folder in the background for the capacity meter."""
+        text = self.source.text().strip()
+        if not force and text == self.measure_source:
+            return
+        for thread in self.measure_threads:
+            thread.cancel()
+        self.measure_source, self.measure_stats = text, None
+        source = Path(text).expanduser() if text else None
+        if source is None or not source.is_dir():
+            self.disc_meter.show_message("Select a source folder to measure" if not text
+                                         else "Source folder not found")
+            return
+        self.disc_meter.show_message("Measuring…", busy=True)
+        thread = MeasureThread(text)
+        thread.done.connect(self._measure_done)
+        thread.failed.connect(self._measure_failed)
+        thread.finished.connect(lambda t=thread: self.measure_threads.remove(t) if t in self.measure_threads else None)
+        self.measure_threads.append(thread)
+        thread.start()
+
+    def _measure_done(self, source: str, stats: dict):
+        if source != self.measure_source:
+            return  # superseded by a newer selection
+        self.measure_stats = stats
+        self._update_meter()
+
+    def _measure_failed(self, source: str, error: str):
+        if source == self.measure_source:
+            self.disc_meter.show_message(f"Cannot measure: {error}")
+
+    def _update_meter(self, *_):
+        """Recompute the estimate when file system or boot image changes (no rescan)."""
+        stats = self.measure_stats
+        if stats is None:
+            return
+        boot_bytes = 0
+        if self.iso_type.currentData() == "boot":
+            boot = Path(self.boot_file.text().strip()).expanduser()
+            if self.boot_file.text().strip() and boot.is_file():
+                boot_bytes = boot.stat().st_size
+        estimate = _estimate_iso_bytes(stats, self.filesystem.currentData(), boot_bytes)
+        self.disc_meter.show_size(estimate, stats["files"], stats["dirs"], stats["bytes"] + boot_bytes)
 
     def _browse_target(self):
         suggested = self.target.text() or str(Path.home() / "Desktop" / "My ISO.iso")
@@ -1398,6 +1768,7 @@ class ISOApp(QMainWindow):
         status_line = self.pack_status if operation == "pack" else self.unpack_status
         progress_bar.setValue(0)
         status_line.setText("Starting operation...")
+        status_line.setToolTip("")
         self.thread = TaskThread(operation, settings)
         self.thread.update.connect(lambda amount, msg: self._progress_ui(progress_bar, status_line, amount, msg))
         self.thread.success.connect(self._task_success)
@@ -1416,7 +1787,19 @@ class ISOApp(QMainWindow):
             created_iso = Path(outputs[0])
             self.last_pack_directory = created_iso.parent
             self.open_pack_folder.setEnabled(created_iso.is_file())
-            self.pack_status.setText("ISO created successfully.")
+            renamed = self.thread.settings.get("joliet_renamed", [])
+            if renamed:
+                hybrid = self.thread.settings.get("filesystem") == "hybrid"
+                names = "name" if len(renamed) == 1 else "names"
+                if hybrid:
+                    note = f"ISO created. {len(renamed)} Joliet {names} shortened; UDF keeps full."
+                else:
+                    note = f"ISO created. {len(renamed)} {names} shortened to Joliet's 64 chars."
+                self.pack_status.setText(note)
+                self.pack_status.setToolTip(self._renamed_tooltip(renamed, hybrid))
+            else:
+                self.pack_status.setText("ISO created successfully.")
+                self.pack_status.setToolTip("")
             self.pack_progress.setValue(100)
         else:
             destination = Path(outputs[0])
@@ -1424,6 +1807,39 @@ class ISOApp(QMainWindow):
             self.open_unpack_folder.setEnabled(destination.is_dir())
             self.unpack_status.setText("ISO extracted successfully.")
             self.unpack_progress.setValue(100)
+
+    @staticmethod
+    def _renamed_tooltip(renamed: list[tuple[str, str, bool]], hybrid: bool, limit: int = 15) -> str:
+        """Hover list of the names shortened in the Joliet namespace, grouped by folder."""
+        rows = []
+        current_folder = None
+        # Engine order is folders-first; sort so each folder forms one group.
+        ordered = sorted(renamed, key=lambda r: (r[0].rpartition("/")[0].casefold(), not r[2], r[0].casefold()))
+        for original, short, is_dir in ordered[:limit]:
+            folder, _, leaf = original.rpartition("/")
+            if folder != current_folder:
+                current_folder = folder
+                # Folder header once per group; long paths keep only their tail.
+                shown = "/" + folder if folder else "/ (root)"
+                if len(shown) > 60:
+                    shown = "…" + shown[-59:]
+                rows.append(f"<tr><td style='color:#64748b; padding-top:6px'>"
+                            f"in {html.escape(shown)}</td></tr>")
+            icon = "📁 " if is_dir else ""
+            rows.append(
+                f"<tr><td style='color:#94a3b8; padding-top:3px'>{icon}{html.escape(leaf)}</td></tr>"
+                f"<tr><td style='padding-left:12px'>→ "
+                f"<span style='color:#e2e8f0'>{html.escape(short)}</span></td></tr>"
+            )
+        more = len(renamed) - limit
+        footer = f"<p style='color:#64748b'>… and {more:,} more</p>" if more > 0 else ""
+        note = ("UDF readers, including Windows, still see the original names."
+                if hybrid else "Joliet allows at most 64 characters per name.")
+        return (
+            "<qt><p><b>Shortened in Joliet</b><br>"
+            f"<span style='color:#64748b'>{note}</span></p>"
+            f"<table cellspacing='0' cellpadding='0'>{''.join(rows)}</table>{footer}</qt>"
+        )
 
     def _task_failed(self, error):
         if self.stack.currentWidget() == self.pack_page:
@@ -1450,6 +1866,9 @@ class ISOApp(QMainWindow):
             QMessageBox.warning(self, "Operation in progress", "The application cannot close while an ISO operation is running.")
             event.ignore()
             return
+        for thread in list(self.measure_threads):
+            thread.cancel()
+            thread.wait(2000)
         event.accept()
 
 
