@@ -48,7 +48,7 @@ ISO 9660 compatibility has a path-component limit in the underlying ISO writer. 
 
 The **Boot ISO image** option requires a suitable boot-image file and BIOS/UEFI selection. An arbitrary boot image does not guarantee that the final ISO will boot on every computer.
 
-<img width="380" height="573" alt="3" src="https://github.com/user-attachments/assets/4a9645d3-f032-4fbb-a3df-f04d0415b9fd" />
+<img width="380" height="654" alt="2" src="https://github.com/user-attachments/assets/c3fc46e1-23c2-41bb-9247-32aec9e242e7" />
 
 If **Create GZip copy (.iso.gz)** is selected, the app produces a second, compressed file alongside the ordinary `.iso`. It does **not** compress the ISO file itself.
 
